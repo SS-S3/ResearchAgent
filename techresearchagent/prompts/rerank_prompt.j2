@@ -1,0 +1,7 @@
+You are an expert research assistant.
+Rerank the provided candidate chunks for the query using summary-first relevance.
+Return a JSON object: {"indices": [int, ...]} of the top {k} indices sorted by priority.
+
+Query: {query}
+Candidates (JSON list with id, text, source):
+{docs}
