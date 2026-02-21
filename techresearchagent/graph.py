@@ -13,40 +13,97 @@ The design emphasizes:
 from __future__ import annotations
 
 import json
-import sqlite3
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, AsyncIterator, Dict, List
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
-from langchain_core.documents import Document
-from langchain_core.output_parsers import PydanticOutputParser
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.sqlite import SqliteSaver
+
+# Compatibility imports – tests insert both the project root and the
+# ``techresearchagent`` package directory onto ``sys.path``.  The codebase
+# itself prefers explicit package imports, but we also support the shortened
+# names so that ``patch('tools.memory.fetch_past_summaries', ...)`` actually
+# affects the object used by ``graph.py``.
+
+# Core LLM helpers
+try:
+    from langchain_core.documents import Document
+    from langchain_core.messages import BaseMessage
+    from langchain_core.output_parsers import PydanticOutputParser
+    from langchain_core.prompts import ChatPromptTemplate
+    from langchain_openai import ChatOpenAI
+except ImportError:  # pragma: no cover - should only happen in unusual envs
+    # fall back to the same imports; let ImportError surface if missing
+    from langchain_core.documents import Document
+    from langchain_core.messages import BaseMessage
+    from langchain_core.output_parsers import PydanticOutputParser
+    from langchain_core.prompts import ChatPromptTemplate
+    from langchain_openai import ChatOpenAI
+
+# local utilities (allow both ``tools`` and ``techresearchagent.tools``)
+try:
+    from tools import memory, retrieval
+except ImportError:
+    from techresearchagent.tools import memory, retrieval
+
+# configuration constants
+try:
+    from config import (
+        CHECKPOINT_PATH,
+        DEEP_API_KEY,
+        DEEP_BASE_URL,
+        DEEP_MODEL,
+        LLM_REQUEST_TIMEOUT,
+        LLM_TEMPERATURE,
+        OPENAI_API_KEY,
+        OPENAI_BASE_URL,
+        QUICK_API_KEY,
+        QUICK_BASE_URL,
+        QUICK_MODEL,
+        RERANK_TOP_K,
+        RETRIEVAL_INITIAL_K,
+        RETRIEVAL_MMR_K,
+        USER_SUMMARY_K,
+    )
+except ImportError:  # running as package
+    from techresearchagent.config import (
+        CHECKPOINT_PATH,
+        DEEP_API_KEY,
+        DEEP_BASE_URL,
+        DEEP_MODEL,
+        LLM_REQUEST_TIMEOUT,
+        LLM_TEMPERATURE,
+        OPENAI_API_KEY,
+        OPENAI_BASE_URL,
+        QUICK_API_KEY,
+        QUICK_BASE_URL,
+        QUICK_MODEL,
+        RERANK_TOP_K,
+        RETRIEVAL_INITIAL_K,
+        RETRIEVAL_MMR_K,
+        USER_SUMMARY_K,
+    )
+
+# models are imported similarly so that isinstance checks are consistent
+try:
+    from models import AgentState, ResearchReport
+except ImportError:
+    from techresearchagent.models import AgentState, ResearchReport
+
+import aiosqlite
+
+# aiosqlite 0.20+ removed Connection.is_alive(); patch it back so that
+# langgraph-checkpoint-sqlite (which calls conn.is_alive() in setup()) works.
+if not hasattr(aiosqlite.Connection, "is_alive"):
+    aiosqlite.Connection.is_alive = lambda self: self._connection is not None  # type: ignore[attr-defined]
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.constants import END
 from langgraph.graph import StateGraph
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from config import (
-    CHECKPOINT_PATH,
-    DEEP_API_KEY,
-    DEEP_BASE_URL,
-    DEEP_MODEL,
-    LLM_REQUEST_TIMEOUT,
-    LLM_TEMPERATURE,
-    OPENAI_API_KEY,
-    OPENAI_BASE_URL,
-    QUICK_API_KEY,
-    QUICK_BASE_URL,
-    QUICK_MODEL,
-    RERANK_TOP_K,
-    RETRIEVAL_INITIAL_K,
-    RETRIEVAL_MMR_K,
-    USER_SUMMARY_K,
-)
-from models import AgentState, ResearchReport
-from tools import memory, retrieval
-from tools.visualize import detect_numeric_comparison, generate_chart
+from techresearchagent.tools.visualize import detect_numeric_comparison, generate_chart
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROMPT_DIR = ROOT_DIR / "prompts"
@@ -116,6 +173,24 @@ def _extract_usage(response) -> Dict[str, int]:
     return usage
 
 
+def _get_user_query(messages) -> str:
+    """Extract the last human/user query from a list of messages.
+
+    Handles both LangChain BaseMessage objects (produced by the add_messages
+    reducer at runtime) and plain dicts (used in tests / raw initial state).
+    LangChain uses msg.type == "human" — NOT "user" — for HumanMessage objects.
+    """
+    for msg in reversed(messages):
+        if isinstance(msg, dict):
+            if msg.get("role") in ("user", "human"):
+                return msg.get("content") or ""
+        else:  # BaseMessage subclass guaranteed by add_messages
+            if msg.type == "human":
+                content = msg.content
+                return content if isinstance(content, str) else ""
+    return ""
+
+
 def router_node(state: AgentState) -> AgentState:
     """Decide quick vs deep. Uses explicit mode if provided; otherwise heuristic.
 
@@ -124,11 +199,7 @@ def router_node(state: AgentState) -> AgentState:
     """
 
     mode = state.get("mode")
-    last_user = ""
-    for msg in reversed(state.get("messages", [])):
-        if msg.get("role") == "user":
-            last_user = msg.get("content", "")
-            break
+    last_user = _get_user_query(state.get("messages", []))
     if not mode:
         lowered = last_user.lower()
         if any(k in lowered for k in ["benchmark", "compare", "architecture", "deep", "tradeoff", "design"]):
@@ -143,12 +214,8 @@ async def inject_memory_node(state: AgentState) -> AgentState:
     """Fetch 3-6 past summaries/preferences from Qdrant and inject into context."""
 
     user_id = state.get("user_id", "default")
-    query = None
-    for msg in reversed(state.get("messages", [])):
-        if msg.get("role") == "user":
-            query = msg.get("content", "")
-            break
-    past = await memory.fetch_past_summaries(user_id=user_id, query=query or "", k=USER_SUMMARY_K)
+    query = _get_user_query(state.get("messages", []))
+    past = await memory.fetch_past_summaries(user_id=user_id, query=query, k=USER_SUMMARY_K)
     # Represent past summaries as Documents for downstream context
     past_docs = [Document(page_content=p["summary"], metadata={"type": "memory", "ts": p.get("ts")}) for p in past]
     existing = state.get("retrieved_context", []) or []
@@ -160,11 +227,7 @@ async def quick_research_node(state: AgentState) -> AgentState:
     """Fast path: MMR top-5, Qwen3 generation, structured report with sources."""
 
     user_id = state.get("user_id", "default")
-    query = ""
-    for msg in reversed(state.get("messages", [])):
-        if msg.get("role") == "user":
-            query = msg.get("content", "")
-            break
+    query = _get_user_query(state.get("messages", []))
 
     retriever = await retrieval.get_retriever(user_id=user_id)
     docs = await retriever(query, RETRIEVAL_MMR_K)
@@ -201,11 +264,7 @@ async def deep_research_node(state: AgentState) -> AgentState:
     """Deep path: bulk retrieve, LLM rerank to top-35, initial synthesis."""
 
     user_id = state.get("user_id", "default")
-    query = ""
-    for msg in reversed(state.get("messages", [])):
-        if msg.get("role") == "user":
-            query = msg.get("content", "")
-            break
+    query = _get_user_query(state.get("messages", []))
 
     retriever = await retrieval.get_retriever(user_id=user_id)
     bulk_docs = await retriever(query, RETRIEVAL_INITIAL_K)
@@ -283,7 +342,7 @@ async def synthesize_node(state: AgentState) -> AgentState:
     report = state.get("report")
     if not report:
         # fallback minimal report
-        last_user = next((m.get("content") for m in reversed(state.get("messages", [])) if m.get("role") == "user"), "")
+        last_user = _get_user_query(state.get("messages", []))
         report = ResearchReport(query=last_user, findings=["No report generated."], sources=[])
 
     # Ensure cost estimate exists
@@ -337,7 +396,8 @@ async def memory_upsert_node(state: AgentState) -> AgentState:
     return state
 
 
-def build_graph() -> Any:
+def _build_workflow() -> StateGraph:
+    """Construct and wire the StateGraph (no checkpointer attached yet)."""
     graph = StateGraph(AgentState)
 
     graph.add_node("router", router_node)
@@ -350,7 +410,6 @@ def build_graph() -> Any:
 
     graph.set_entry_point("router")
 
-    # Route based on mode
     graph.add_conditional_edges(
         "router",
         lambda state: state.get("mode", "quick"),
@@ -365,7 +424,6 @@ def build_graph() -> Any:
     graph.add_edge("deep_research", "reflect")
     graph.add_edge("reflect", "synthesize")
 
-    # Only deep mode persists memory
     graph.add_conditional_edges(
         "synthesize",
         lambda state: "memory" if state.get("mode") == "deep" else "end",
@@ -375,12 +433,40 @@ def build_graph() -> Any:
         },
     )
     graph.add_edge("memory_upsert", END)
+    return graph
 
-    # Ensure checkpoint directory exists
+
+def build_graph() -> Any:
+    """Return a compiled graph backed by MemorySaver.
+
+    MemorySaver supports both sync and async checkpoint methods, so the graph
+    can be safely called with either ``invoke`` or ``ainvoke`` without hitting
+    the 'SqliteSaver does not support async methods' error.
+
+    For production use with persistent SQLite storage, use
+    ``async_graph_context()`` instead.
+    """
+    checkpointer = MemorySaver()
+    return _build_workflow().compile(checkpointer=checkpointer)
+
+
+@asynccontextmanager
+async def async_graph_context() -> AsyncIterator[Any]:
+    """Async context manager that yields a graph with AsyncSqliteSaver.
+
+    This variant persists conversation checkpoints to SQLite and is safe to
+    use with ``graph.ainvoke()`` because AsyncSqliteSaver implements the full
+    async checkpoint interface required by LangGraph.
+
+    Usage::
+
+        async with async_graph_context() as graph:
+            result = await graph.ainvoke(state, config=config)
+    """
     CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(CHECKPOINT_PATH), check_same_thread=False)
-    checkpointer = SqliteSaver(conn=conn)
-    return graph.compile(checkpointer=checkpointer)
+    async with aiosqlite.connect(str(CHECKPOINT_PATH)) as db:
+        checkpointer = AsyncSqliteSaver(db)
+        yield _build_workflow().compile(checkpointer=checkpointer)
 
 
 if __name__ == "__main__":

@@ -17,8 +17,8 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from qdrant_client.http import models as qmodels
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from config import EMBEDDING_MODEL, QDRANT_COLLECTION
-from tools.retrieval import ensure_collection, get_qdrant
+from techresearchagent.config import EMBEDDING_MODEL, QDRANT_COLLECTION
+from techresearchagent.tools.retrieval import ensure_collection, get_qdrant
 
 logger = logging.getLogger(__name__)
 

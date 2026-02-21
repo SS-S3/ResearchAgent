@@ -78,10 +78,24 @@ class _Settings(BaseSettings):
         _ROOT.parent / "checkpoints" / "agent.sqlite",
         description="SQLite checkpoint file path.",
     )
+    
+    # ── App Settings ──────────────────────────────────────────────────
+    APP_TITLE: str = Field("TechResearchAgent", description="App display name.")
+    APP_DESCRIPTION: str = Field(
+        "Dual-mode AI research assistant with RAG",
+        description="App description.",
+    )
 
 
 # ── Singleton instance ────────────────────────────────────────────────
 _settings = _Settings()
+
+# Alias this module under the simple name ``config`` so that both
+# ``import config`` and ``from techresearchagent import config`` return
+# the same object. This mirrors what the test suite does when it inserts
+# ``techresearchagent`` onto ``sys.path``.
+import sys
+sys.modules.setdefault("config", sys.modules.get(__name__))
 
 # ── Module-level exports (used by the rest of the codebase) ───────────
 QUICK_API_KEY: str = _settings.QUICK_API_KEY
@@ -111,3 +125,7 @@ RERANK_TOP_K: int = _settings.RERANK_TOP_K
 USER_SUMMARY_K: int = _settings.USER_SUMMARY_K
 
 CHECKPOINT_PATH: Path = _settings.CHECKPOINT_PATH
+
+# ── App Settings ────────────────────────────────────────────────────────
+APP_TITLE: str = _settings.APP_TITLE
+APP_DESCRIPTION: str = _settings.APP_DESCRIPTION

@@ -12,8 +12,8 @@ from fastembed import TextEmbedding
 from qdrant_client.http import models as qmodels
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from config import EMBEDDING_MODEL, QDRANT_COLLECTION
-from tools.retrieval import ensure_collection, get_qdrant
+from techresearchagent.config import EMBEDDING_MODEL, QDRANT_COLLECTION
+from techresearchagent.tools.retrieval import ensure_collection, get_qdrant
 
 
 def _client():
@@ -37,30 +37,34 @@ def _ensure() -> None:
 async def fetch_past_summaries(user_id: str, query: str, k: int) -> List[Dict]:
     """Retrieve k most relevant past summaries for this user."""
 
-    _ensure()
-    client = _client()
-    vector = _embed(query)
-    hits = client.search(
-        collection_name=QDRANT_COLLECTION,
-        query_vector=vector,
-        limit=k,
-        with_payload=True,
-        query_filter=qmodels.Filter(
-            must=[qmodels.FieldCondition(key="type", match=qmodels.MatchValue(value="memory")),
-                  qmodels.FieldCondition(key="user_id", match=qmodels.MatchValue(value=user_id))]
-        ),
-    )
-    results: List[Dict] = []
-    for hit in hits:
-        payload = hit.payload or {}
-        results.append(
-            {
-                "summary": payload.get("summary", ""),
-                "ts": payload.get("ts"),
-                "query": payload.get("query", ""),
-            }
+    try:
+        _ensure()
+        client = _client()
+        vector = _embed(query)
+        result = client.query_points(
+            collection_name=QDRANT_COLLECTION,
+            query=vector,
+            limit=k,
+            with_payload=True,
+            query_filter=qmodels.Filter(
+                must=[qmodels.FieldCondition(key="type", match=qmodels.MatchValue(value="memory")),
+                      qmodels.FieldCondition(key="user_id", match=qmodels.MatchValue(value=user_id))]
+            ),
         )
-    return results
+        results: List[Dict] = []
+        for hit in result.points:
+            payload = hit.payload or {}
+            results.append(
+                {
+                    "summary": payload.get("summary", ""),
+                    "ts": payload.get("ts"),
+                    "query": payload.get("query", ""),
+                }
+            )
+        return results
+    except Exception:
+        # if Qdrant is unreachable just act like there is no memory
+        return []
 
 
 async def upsert_session_summary(user_id: str, query: str, summary: str, metadata: Dict) -> None:

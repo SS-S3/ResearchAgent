@@ -37,3 +37,6 @@ streamlit>=1.38.0
 
 # Reliability
 tenacity>=8.2
+
+# Async SQLite (required by AsyncSqliteSaver for LangGraph checkpointing)
+aiosqlite>=0.19

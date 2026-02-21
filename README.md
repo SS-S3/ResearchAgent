@@ -1,196 +1,119 @@
-# TechResearchAgent
+# TechResearchAgent 🔬
 
-A production-grade, dual-mode RAG-powered research agent designed for technical and engineering audiences. Transforms raw research papers, documentation, blogs, code repositories, and web sources into high-signal, production-ready insights.
+A dual-mode AI research assistant with RAG (Retrieval Augmented Generation). Supports **Quick** mode for fast responses and **Deep** mode for comprehensive research.
 
-## Architecture
+## Features
 
-```
-              ┌───────────┐
-              │   Router   │
-              │ (quick/deep)│
-              └─────┬──────┘
-            ┌───────┴───────┐
-            │               │
-     ┌──────▼──────┐  ┌────▼──────────┐
-     │ Quick Mode  │  │ Inject Memory │
-     │  (Qwen3 8B) │  │  (Qdrant)     │
-     └──────┬──────┘  └────┬──────────┘
-            │               │
-            │         ┌─────▼─────────┐
-            │         │ Deep Research  │
-            │         │ (GLM/Fireworks)│
-            │         └─────┬─────────┘
-            │               │
-            │         ┌─────▼─────┐
-            │         │  Reflect  │
-            │         └─────┬─────┘
-            │               │
-     ┌──────▼───────────────▼──────┐
-     │        Synthesize           │
-     │  (sources, cost, charts)    │
-     └──────┬──────────────┬───────┘
-            │              │
-            ▼        ┌─────▼──────┐
-           END       │ Memory     │
-                     │ Upsert     │
-                     └─────┬──────┘
-                           ▼
-                          END
-```
+- ⚡ **Quick Mode**: Fast responses using MMR retrieval and lightweight models
+- 🔬 **Deep Mode**: Comprehensive research with LLM reranking, reflection, and auto-generated visualizations
+- 📚 **RAG System**: Qdrant vector database for memory and context retrieval
+- 🧠 **Memory**: Session summaries stored for future context injection
+- 📊 **Visualizations**: Auto-generated charts for numeric comparisons (deep mode)
 
-## Key Capabilities
+## Requirements
 
-### Dual Modes
+- Python 3.11+
+- Docker (for Qdrant vector database)
+- API keys (see setup below)
 
-| Mode      | Latency | Model                | Retrieval              | Output                           |
-| --------- | ------- | -------------------- | ---------------------- | -------------------------------- |
-| **Quick** | <30 s   | Qwen3 8B (Groq)      | Top-5 MMR chunks       | Focused answer + 5 sources       |
-| **Deep**  | <3 min  | GLM-4 9B (Fireworks) | 100→35 reranked chunks | Rich synthesis + charts + memory |
+## Quick Start
 
-### Persistent Memory (Qdrant)
-
-- Stores user preferences and auto-summarised session insights after every deep run
-- Injects 3–6 relevant past summaries into every query
-- Enables cross-conversation referencing that improves over time
-
-### Controlled Ingestion (Deep Mode Only)
-
-- **Web**: BeautifulSoup with JS-rendered Crawl4AI fallback
-- **PDF**: PyPDFLoader
-- **arXiv**: ArxivLoader
-- User-approved; ingested content joins the persistent RAG knowledge base
-
-### Production Features
-
-- Token / cost tracking per query
-- Tenacity retries with exponential backoff
-- Structured Pydantic outputs (`ResearchReport` schema)
-- Clean LangGraph architecture with SQLite checkpointer
-- Sandboxed matplotlib chart generation for numeric comparisons
-- Dual-provider LLM routing (separate API keys / base URLs for quick vs deep)
-
-## Tech Stack
-
-| Component     | Technology                                          |
-| ------------- | --------------------------------------------------- |
-| Orchestration | LangGraph 0.2+ (stateful graph + SQLite checkpoint) |
-| Vector DB     | Qdrant (dense + filtered search)                    |
-| Embeddings    | BAAI/bge-small-en-v1.5 via FastEmbed (384-dim)      |
-| Quick LLM     | Qwen3 8B Instruct (Groq, OpenAI-compat)             |
-| Deep LLM      | GLM-4 9B Chat (Fireworks, OpenAI-compat)            |
-| UI            | Streamlit                                           |
-| Config        | pydantic-settings + `.env`                          |
-| Reliability   | Tenacity, graceful fallbacks                        |
-
-## Setup
-
-### 1. Prerequisites
-
-- Python 3.10+
-- Docker (for local Qdrant)
-- Free API keys from **Groq** and/or **Fireworks** (see below)
-
-### 2. Install
+### 1. Clone and Setup
 
 ```bash
-git clone <repo-url>
+# Navigate to project
 cd ResearchAgent
+
+# Create virtual environment
 python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+source .venv/bin/activate  # or .venv\Scripts\activate on Windows
+
+# Install dependencies
 pip install -r techresearchagent/requirements.txt
-pip install langgraph-checkpoint-sqlite
 ```
 
-> **Note:** If `onnxruntime` fails to import, pin compatible versions:
->
-> ```bash
-> pip install "numpy==1.26.4" "onnxruntime==1.18.1"
-> ```
-
-### 3. Configure
+### 2. Configure API Keys
 
 ```bash
+# Copy the example env file
 cp .env.example .env
-# Edit .env with your API keys
+
+# Edit .env with your API keys:
+# - QUICK_API_KEY: Groq or OpenRouter (for quick mode)
+# - DEEP_API_KEY: Fireworks or OpenRouter (for deep mode)
+# - Or use OPENAI_API_KEY as fallback
 ```
 
-Key environment variables:
-
-| Variable         | Where to get it                                                                            | Cost           |
-| ---------------- | ------------------------------------------------------------------------------------------ | -------------- |
-| `QUICK_API_KEY`  | [console.groq.com](https://console.groq.com) → API Keys                                    | Free           |
-| `DEEP_API_KEY`   | [fireworks.ai](https://fireworks.ai) → Dashboard → API Keys                                | Free $1 credit |
-| `QDRANT_API_KEY` | Leave blank for local Docker                                                               | Free           |
-| `OPENAI_API_KEY` | _(optional fallback)_ [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | Paid           |
-
-### 4. Start Qdrant (local)
+### 3. Start Qdrant (Vector Database)
 
 ```bash
 docker run -p 6333:6333 qdrant/qdrant
 ```
 
-### 5. Run
+### 4. Run the App
 
 ```bash
-source .venv/bin/activate
 streamlit run app.py
 ```
 
-Open **http://localhost:8501** — use the sidebar **System Status** panel to verify all checks pass.
+## Configuration
 
-### 6. Run Tests
+All settings are in `.env`:
 
-```bash
-source .venv/bin/activate
-pip install pytest
-python -m pytest tests/ -v
+| Variable          | Description          | Default                                   |
+| ----------------- | -------------------- | ----------------------------------------- |
+| `QUICK_MODEL`     | Model for quick mode | `qwen/qwen3-8b`                           |
+| `DEEP_MODEL`      | Model for deep mode  | `accounts/fireworks/models/glm-4-9b-chat` |
+| `QDRANT_URL`      | Qdrant server URL    | `http://localhost:6333`                   |
+| `EMBEDDING_MODEL` | Embedding model      | `BAAI/bge-small-en-v1.5`                  |
+
+## Usage
+
+1. **Select Mode**: Choose Quick (⚡) or Deep (🔬) mode
+2. **Enter User ID**: Namespace for your memory/retrieval
+3. **Ask Question**: Enter your research query
+4. **View Results**: See findings, tradeoffs, recommendations, and sources
+
+### Deep Mode Additional Features
+
+- **Source Ingestion**: Add URLs, PDFs, or arXiv papers
+- **Auto-Charts**: Numeric comparisons generate visualizations
+- **Memory**: Session summaries stored for future context
+
+## Architecture
+
 ```
-
-40 tests covering config, models, MMR, visualise helpers, graph construction, router logic, token tracking, synthesise node, embeddings, rerank parsing, and memory injection.
-
-## Cost Breakdown
-
-| Mode  | Estimated Cost     | Provider  |
-| ----- | ------------------ | --------- |
-| Quick | ~$0.00 (free tier) | Groq      |
-| Deep  | <$0.01 per query   | Fireworks |
-
-## Project Structure
-
-```
-ResearchAgent/
-├── app.py                          # Streamlit UI
-├── .env                            # Your API keys (git-ignored)
-├── .env.example                    # Environment template
-├── tests/
-│   └── test_agent.py               # 40-test functional suite
+TechResearchAgent/
+├── app.py                 # Streamlit UI (minimalistic)
 ├── techresearchagent/
-│   ├── __init__.py
-│   ├── config.py                   # Centralised settings (pydantic-settings)
-│   ├── graph.py                    # LangGraph orchestration (7 nodes)
-│   ├── models.py                   # Pydantic schemas & AgentState
-│   ├── requirements.txt            # Pinned dependencies
-│   ├── prompts/
-│   │   ├── rerank_prompt.j2        # LLM reranking prompt
-│   │   ├── system_deep.j2          # Deep-mode system prompt
-│   │   └── system_quick.j2         # Quick-mode system prompt
+│   ├── config.py         # Settings & configuration
+│   ├── graph.py          # LangGraph orchestration
+│   ├── models.py         # Pydantic schemas
+│   ├── prompts/          # Jinja2 templates
 │   └── tools/
-│       ├── __init__.py
-│       ├── ingest.py               # Source ingestion (web, PDF, arXiv)
-│       ├── memory.py               # Qdrant long-term memory
-│       ├── retrieval.py            # Retrieval, MMR, LLM reranking
-│       └── visualize.py            # Sandboxed chart generation
-└── README.md
+│       ├── retrieval.py  # Qdrant + MMR retrieval
+│       ├── memory.py     # Session memory
+│       ├── ingest.py    # Source ingestion
+│       └── visualize.py # Chart generation
+└── tests/                # Test suite
 ```
 
-## Deployment
+## Modes
 
-Deployable on free tiers:
+### Quick Mode
 
-- **Streamlit Cloud**: Connect repo, set secrets in dashboard
-- **Railway**: Add `Procfile` with `web: streamlit run app.py --server.port $PORT --server.headless true`
-- **Hugging Face Spaces**: Use Streamlit SDK space type
-- **Docker**: Bring your own `Dockerfile` — the app needs only the `.venv` + a reachable Qdrant instance
+- Fast retrieval (top-5 chunks via MMR)
+- Lightweight model (Groq/OpenRouter)
+- <30 second response time
+- Best for simple queries
+
+### Deep Mode
+
+- Bulk retrieval (100 chunks) → LLM rerank (top-35)
+- Reflection node for quality
+- Auto-visualization for numeric data
+- Session memory persistence
+- Best for comprehensive research
 
 ## License
 
