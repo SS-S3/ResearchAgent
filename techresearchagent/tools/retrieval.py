@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+import threading
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterable, List, Sequence
+from typing import Callable, Iterable, List, Optional, Sequence
 
 import numpy as np
 from fastembed import TextEmbedding
@@ -27,6 +29,7 @@ from techresearchagent.config import (
     QDRANT_API_KEY,
     QDRANT_COLLECTION,
     QDRANT_URL,
+    QDRANT_PATH,
 )
 
 PROMPT_DIR = Path(__file__).resolve().parent.parent / "prompts"
@@ -36,6 +39,10 @@ _env = Environment(
     trim_blocks=True,
     lstrip_blocks=True,
 )
+
+_QDRANT_LOCK = threading.Lock()
+# True process-level singleton — survives st.rerun() re-executions
+_qdrant_client: Optional[QdrantClient] = None
 
 
 class _DummyEmbedder:
@@ -69,20 +76,99 @@ class _DummyEmbedder:
 
 @lru_cache(maxsize=1)
 def get_embedder() -> TextEmbedding | _DummyEmbedder:
+    def _try_load() -> TextEmbedding:
+        try:
+            return TextEmbedding(model_name=EMBEDDING_MODEL)
+        except Exception as exc:
+            # ONNXRuntime raises NoSuchFile when the snapshot dir exists but the
+            # .onnx file inside it is missing (corrupt / partial download).
+            # Clear the broken cache entry and retry once.
+            exc_str = str(exc)
+            if "NoSuchFile" in exc_str or "No such file" in exc_str:
+                import glob, shutil, re
+                cache_dirs = glob.glob(
+                    "/var/folders/*/*/*/fastembed_cache/models--qdrant--bge-small*"
+                )
+                for d in cache_dirs:
+                    shutil.rmtree(d, ignore_errors=True)
+                    import logging
+                    logging.getLogger(__name__).warning("Cleared corrupt fastembed cache: %s", d)
+                return TextEmbedding(model_name=EMBEDDING_MODEL)  # second attempt
+            raise
+
     try:
-        return TextEmbedding(model_name=EMBEDDING_MODEL)
+        return _try_load()
     except Exception:
         # Could be network issues, missing ONNX cache, etc. Dump a warning
-        # and return a dummy embedder so that MM R and tests continue.
+        # and return a dummy embedder so that MMR and tests continue.
         import logging
-
         logging.getLogger(__name__).warning("fallback to dummy embedder")
         return _DummyEmbedder(model_name=EMBEDDING_MODEL)
 
 
-@lru_cache(maxsize=1)
+def _clear_stale_lock(path: Path) -> None:
+    """Remove the Qdrant local-storage lock file if it exists (stale from a prior crash)."""
+    lock_file = path / ".lock"
+    if lock_file.exists():
+        try:
+            lock_file.unlink()
+            import logging
+            logging.getLogger(__name__).info("Removed stale Qdrant lock file: %s", lock_file)
+        except OSError:
+            pass
+
+
 def get_qdrant() -> QdrantClient:
-    return QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY or None)
+    """Return the shared Qdrant client singleton.
+
+    Uses a module-level global (not lru_cache) so the same client instance is
+    reused across Streamlit st.rerun() re-executions within the same process.
+    Falls back to local SQLite-backed storage if the Qdrant server is down,
+    cleaning up any stale lock file from a previous crashed session first.
+    """
+    global _qdrant_client
+    if _qdrant_client is not None:
+        return _qdrant_client
+    with _QDRANT_LOCK:
+        if _qdrant_client is not None:  # double-checked locking
+            return _qdrant_client
+        try:
+            client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY or None, timeout=5)
+            client.get_collections()  # validation ping
+            _qdrant_client = client
+        except Exception:
+            _log = __import__("logging").getLogger(__name__)
+            _log.info(
+                "Qdrant server at %s unreachable. Falling back to local storage at %s",
+                QDRANT_URL, QDRANT_PATH,
+            )
+            if QDRANT_PATH:
+                QDRANT_PATH.parent.mkdir(parents=True, exist_ok=True)
+                # Attempt to open local storage, retrying once after clearing a stale lock.
+                for attempt in range(2):
+                    try:
+                        _clear_stale_lock(QDRANT_PATH)
+                        _qdrant_client = QdrantClient(path=str(QDRANT_PATH))
+                        break  # success
+                    except Exception as local_err:
+                        if "already accessed" in str(local_err) and attempt == 0:
+                            _log.warning(
+                                "Local Qdrant lock conflict — clearing lock and retrying: %s",
+                                local_err,
+                            )
+                            # Force-remove the lock file and try once more
+                            _clear_stale_lock(QDRANT_PATH)
+                            continue
+                        # Give up and fall through to in-memory mode
+                        _log.warning(
+                            "Local Qdrant unavailable after retry — using in-memory store: %s",
+                            local_err,
+                        )
+                        _qdrant_client = QdrantClient(location=":memory:")
+                        break
+            else:
+                _qdrant_client = QdrantClient(location=":memory:")
+        return _qdrant_client
 
 
 def ensure_collection() -> None:
@@ -95,8 +181,9 @@ def ensure_collection() -> None:
                 collection_name=QDRANT_COLLECTION,
                 vectors_config=qmodels.VectorParams(size=EMBEDDING_DIM, distance=qmodels.Distance.COSINE),
             )
-    except Exception:
-        # swallow any connection errors
+    except Exception as e:
+        # Connection failures here are expected if running in local mode or server is down.
+        # Fallback is handled in get_qdrant().
         return
 
 
@@ -213,11 +300,18 @@ async def get_retriever(user_id: str) -> Callable[[str, int], List[Document]]:
             if not docs:
                 return []
             return mmr_select(docs, query=query, k=k, lambda_mult=0.5)
-        except Exception:
+        except Exception as e:
             # Qdrant unreachable / no data — return empty so LLM answers from
             # its own knowledge without crashing the graph.
             import logging
-            logging.getLogger(__name__).warning("Qdrant retrieval failed; returning empty context")
+            logging.getLogger(__name__).warning(f"Qdrant retrieval failed: {e}")
             return []
 
     return _retrieve
+
+
+# ── Module Aliasing (must be LAST — after all symbols are defined) ────
+# Ensures 'tools.retrieval' and 'techresearchagent.tools.retrieval' point to
+# the same fully-initialized module object, preventing double-load issues.
+sys.modules.setdefault("tools.retrieval", sys.modules[__name__])
+sys.modules["techresearchagent.tools.retrieval"] = sys.modules[__name__]

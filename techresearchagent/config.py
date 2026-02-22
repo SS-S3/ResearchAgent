@@ -32,7 +32,7 @@ class _Settings(BaseSettings):
         description="OpenAI-compatible base URL for quick mode.",
     )
     QUICK_MODEL: str = Field(
-        "qwen/qwen3-8b",
+        "llama-3.3-70b-versatile",
         description="Model name for quick-mode inference.",
     )
 
@@ -56,21 +56,26 @@ class _Settings(BaseSettings):
 
     # ── LLM behaviour ─────────────────────────────────────────────────
     LLM_TEMPERATURE: float = Field(0.2, ge=0.0, le=2.0)
-    LLM_REQUEST_TIMEOUT: int = Field(120, description="Per-request timeout in seconds.")
+    LLM_REQUEST_TIMEOUT: int = Field(180, description="Per-request timeout in seconds (deep mode can use up to ~2 min).")
+    DEEP_MAX_TOKENS: int = Field(8192, description="Max output tokens for deep-mode LLM calls.")
 
     # ── Qdrant ────────────────────────────────────────────────────────
     QDRANT_URL: str = Field("http://localhost:6333", description="Qdrant server URL.")
     QDRANT_API_KEY: Optional[str] = Field(None, description="Qdrant API key (optional for local).")
     QDRANT_COLLECTION: str = Field("tech_research", description="Default collection name.")
+    QDRANT_PATH: Optional[Path] = Field(
+        _ROOT.parent / "checkpoints" / "qdrant_local",
+        description="Local path for Qdrant storage if URL is unavailable."
+    )
 
     # ── Embeddings ────────────────────────────────────────────────────
     EMBEDDING_MODEL: str = Field("BAAI/bge-small-en-v1.5")
     EMBEDDING_DIM: int = Field(384, description="Dimension of embedding vectors.")
 
     # ── Retrieval knobs ───────────────────────────────────────────────
-    RETRIEVAL_INITIAL_K: int = Field(100, description="Bulk-retrieve count for deep mode.")
+    RETRIEVAL_INITIAL_K: int = Field(150, description="Bulk-retrieve count for deep mode.")
     RETRIEVAL_MMR_K: int = Field(5, description="Final MMR count for quick mode.")
-    RERANK_TOP_K: int = Field(35, description="Reranker target after LLM rerank in deep mode.")
+    RERANK_TOP_K: int = Field(50, description="Reranker target after LLM rerank in deep mode.")
     USER_SUMMARY_K: int = Field(6, description="Max past summaries to inject from memory.")
 
     # ── Checkpointer ──────────────────────────────────────────────────
@@ -111,10 +116,12 @@ OPENAI_BASE_URL: str = _settings.OPENAI_BASE_URL
 
 LLM_TEMPERATURE: float = _settings.LLM_TEMPERATURE
 LLM_REQUEST_TIMEOUT: int = _settings.LLM_REQUEST_TIMEOUT
+DEEP_MAX_TOKENS: int = _settings.DEEP_MAX_TOKENS
 
 QDRANT_URL: str = _settings.QDRANT_URL
 QDRANT_API_KEY: Optional[str] = _settings.QDRANT_API_KEY
 QDRANT_COLLECTION: str = _settings.QDRANT_COLLECTION
+QDRANT_PATH: Optional[Path] = _settings.QDRANT_PATH
 
 EMBEDDING_MODEL: str = _settings.EMBEDDING_MODEL
 EMBEDDING_DIM: int = _settings.EMBEDDING_DIM

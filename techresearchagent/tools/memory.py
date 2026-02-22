@@ -3,7 +3,7 @@
 Stores and retrieves session summaries and user preferences to inject into future queries.
 """
 from __future__ import annotations
-
+import sys
 import time
 from typing import Dict, List
 from uuid import uuid4
@@ -11,6 +11,10 @@ from uuid import uuid4
 from fastembed import TextEmbedding
 from qdrant_client.http import models as qmodels
 from tenacity import retry, stop_after_attempt, wait_exponential
+
+# ── Module Aliasing ────────────────────────────────────────────────
+sys.modules["tools.memory"] = sys.modules.get(__name__)
+sys.modules["techresearchagent.tools.memory"] = sys.modules.get(__name__)
 
 from techresearchagent.config import EMBEDDING_MODEL, QDRANT_COLLECTION
 from techresearchagent.tools.retrieval import ensure_collection, get_qdrant
@@ -62,8 +66,10 @@ async def fetch_past_summaries(user_id: str, query: str, k: int) -> List[Dict]:
                 }
             )
         return results
-    except Exception:
+    except Exception as e:
         # if Qdrant is unreachable just act like there is no memory
+        import logging
+        logging.getLogger(__name__).warning(f"Qdrant memory fetch failed: {e}")
         return []
 
 
@@ -81,13 +87,17 @@ async def upsert_session_summary(user_id: str, query: str, summary: str, metadat
     }
     payload.update(metadata or {})
     vector = _embed(summary)
-    client.upsert(
-        collection_name=QDRANT_COLLECTION,
-        points=[
-            qmodels.PointStruct(
-                id=str(uuid4()),
-                vector=vector,
-                payload=payload,
-            )
-        ],
-    )
+    try:
+        client.upsert(
+            collection_name=QDRANT_COLLECTION,
+            points=[
+                qmodels.PointStruct(
+                    id=str(uuid4()),
+                    vector=vector,
+                    payload=payload,
+                )
+            ],
+        )
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(f"Qdrant memory upsert failed: {e}")

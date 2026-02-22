@@ -27,6 +27,8 @@ pypdf>=4.2.0
 beautifulsoup4>=4.12
 lxml>=5.2
 arxiv>=2.1
+duckduckgo-search>=6.0      # Free web search for auto-scrape pipeline
+crawl4ai>=0.3.0             # JS-rendered web scraping
 
 # Visualization for deep-mode charts
 matplotlib>=3.8

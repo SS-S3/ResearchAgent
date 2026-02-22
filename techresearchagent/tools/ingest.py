@@ -4,7 +4,7 @@ Deep mode only. Supports Crawl4AI (web/markdown), PDF (via pypdf), and arXiv.
 All ingestion is gated by user approval (UI should collect consent; here we assume approval flag).
 """
 from __future__ import annotations
-
+import sys
 import asyncio
 import logging
 from typing import Dict, List, Optional
@@ -12,8 +12,11 @@ from uuid import uuid4
 
 from fastembed import TextEmbedding
 from langchain_community.document_loaders import ArxivLoader, PyPDFLoader
-from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+# ── Module Aliasing ────────────────────────────────────────────────
+sys.modules["tools.ingest"] = sys.modules.get(__name__)
+sys.modules["techresearchagent.tools.ingest"] = sys.modules.get(__name__)
 from qdrant_client.http import models as qmodels
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -25,7 +28,18 @@ logger = logging.getLogger(__name__)
 
 @retry(wait=wait_exponential(multiplier=1, min=1, max=6), stop=stop_after_attempt(3))
 def _embedder() -> TextEmbedding:
-    return TextEmbedding(model_name=EMBEDDING_MODEL)
+    try:
+        return TextEmbedding(model_name=EMBEDDING_MODEL)
+    except Exception as exc:
+        exc_str = str(exc)
+        if "NoSuchFile" in exc_str or "No such file" in exc_str:
+            import glob, shutil
+            for d in glob.glob(
+                "/var/folders/*/*/*/fastembed_cache/models--qdrant--bge-small*"
+            ):
+                shutil.rmtree(d, ignore_errors=True)
+                logger.warning("Cleared corrupt fastembed cache: %s", d)
+        raise  # let @retry handle the retry
 
 
 def _split_docs(docs: List[Document], chunk_size: int = 900, chunk_overlap: int = 120) -> List[Document]:
@@ -140,4 +154,48 @@ async def ingest_sources(
 
     results = await asyncio.gather(*tasks) if tasks else []
     ingested = [item for sub in results for item in sub]
+    return ingested
+
+
+async def search_and_scrape_for_query(
+    query: str,
+    user_id: str,
+    num_results: int = 5,
+) -> List[str]:
+    """Search the web for *query*, scrape the top results, and store them in Qdrant.
+
+    This drives the automatic RAG ingestion pipeline:
+      DuckDuckGo search → top URLs → Crawl4AI scrape → embed → Qdrant upsert
+
+    Returns the list of successfully ingested URLs.
+    """
+    urls: List[str] = []
+
+    # ── 1. Web search via DuckDuckGo (no API key required) ──────────────
+    try:
+        from duckduckgo_search import DDGS
+
+        with DDGS() as ddgs:
+            results = list(ddgs.text(query, max_results=num_results))
+        urls = [r["href"] for r in results if r.get("href")]
+        logger.info("DDG search for %r returned %d URLs", query, len(urls))
+    except Exception:
+        logger.warning("DuckDuckGo search failed for %r; skipping auto-scrape", query, exc_info=True)
+        return []
+
+    if not urls:
+        return []
+
+    # ── 2. Scrape each URL and store in Qdrant ───────────────────────────
+    tasks = [ingest_web(url, user_id=user_id, approved=True) for url in urls]
+    results_list = await asyncio.gather(*tasks, return_exceptions=True)
+
+    ingested: List[str] = []
+    for r in results_list:
+        if isinstance(r, list):
+            ingested.extend(r)
+        elif isinstance(r, Exception):
+            logger.debug("Scrape error: %s", r)
+
+    logger.info("Auto-scrape ingested %d/%d sources for %r", len(ingested), len(urls), query)
     return ingested

@@ -13,9 +13,11 @@ The design emphasizes:
 from __future__ import annotations
 
 import json
+import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
@@ -43,8 +45,10 @@ except ImportError:  # pragma: no cover - should only happen in unusual envs
 # local utilities (allow both ``tools`` and ``techresearchagent.tools``)
 try:
     from tools import memory, retrieval
+    from tools.ingest import search_and_scrape_for_query
 except ImportError:
     from techresearchagent.tools import memory, retrieval
+    from techresearchagent.tools.ingest import search_and_scrape_for_query
 
 # configuration constants
 try:
@@ -52,6 +56,7 @@ try:
         CHECKPOINT_PATH,
         DEEP_API_KEY,
         DEEP_BASE_URL,
+        DEEP_MAX_TOKENS,
         DEEP_MODEL,
         LLM_REQUEST_TIMEOUT,
         LLM_TEMPERATURE,
@@ -70,6 +75,7 @@ except ImportError:  # running as package
         CHECKPOINT_PATH,
         DEEP_API_KEY,
         DEEP_BASE_URL,
+        DEEP_MAX_TOKENS,
         DEEP_MODEL,
         LLM_REQUEST_TIMEOUT,
         LLM_TEMPERATURE,
@@ -132,7 +138,7 @@ def _quick_llm() -> ChatOpenAI:
 
 @retry(wait=wait_exponential(multiplier=1, min=1, max=6), stop=stop_after_attempt(3))
 def _deep_llm() -> ChatOpenAI:
-    """Factory for deep-mode LLM (Fireworks / OpenRouter)."""
+    """Factory for deep-mode LLM (Fireworks / OpenRouter) with high output token budget."""
     api_key = DEEP_API_KEY or OPENAI_API_KEY
     base_url = DEEP_BASE_URL if DEEP_API_KEY else OPENAI_BASE_URL
     return ChatOpenAI(
@@ -141,6 +147,7 @@ def _deep_llm() -> ChatOpenAI:
         base_url=base_url,
         temperature=LLM_TEMPERATURE,
         timeout=LLM_REQUEST_TIMEOUT,
+        max_tokens=DEEP_MAX_TOKENS,
     )
 
 
@@ -171,6 +178,98 @@ def _extract_usage(response) -> Dict[str, int]:
             usage["completion_tokens"] = token_usage.get("completion_tokens", 0)
             usage["total_tokens"] = token_usage.get("total_tokens", 0)
     return usage
+
+
+_log = logging.getLogger(__name__)
+
+
+def _parse_report(raw: str, query: str) -> ResearchReport:
+    """Robustly parse an LLM response into a ResearchReport.
+
+    Handles the common failure modes of reasoning / thinking models (e.g. Qwen):
+      1. ``<think>…</think>`` blocks emitted before the JSON.
+      2. Markdown code fences  (```json … ```  or  ``` … ```).
+      3. Conversational preamble / postamble around the JSON object.
+      4. Trailing commas or other minor JSON quirks via a lenient pass.
+
+    Falls back to a minimal report with the raw text as a finding rather than
+    raising, so the user always gets usable output.
+    """
+    # ── Step 1: strip <think>…</think> reasoning blocks ──────────────
+    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+
+    # ── Step 2: strip markdown code fences ───────────────────────────
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    else:
+        # ── Step 3: find the outermost JSON object brace span ─────────
+        start = text.find("{")
+        if start != -1:
+            # Walk forward tracking brace depth to find matching closing brace
+            depth = 0
+            end = start
+            in_string = False
+            escape_next = False
+            for i, ch in enumerate(text[start:], start):
+                if escape_next:
+                    escape_next = False
+                    continue
+                if ch == "\\" and in_string:
+                    escape_next = True
+                    continue
+                if ch == '"' and not escape_next:
+                    in_string = not in_string
+                if not in_string:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            end = i
+                            break
+            text = text[start : end + 1]
+
+    # ── Step 4: attempt standard parse ───────────────────────────────
+    parser = PydanticOutputParser(pydantic_object=ResearchReport)
+    try:
+        return parser.parse(text)
+    except Exception:
+        pass
+
+    # ── Step 5: lenient parse — fix trailing commas, then try again ──
+    try:
+        # Remove trailing commas before } or ] (common LLM JSON mistake)
+        cleaned = re.sub(r",\s*([}\]])", r"\1", text)
+        data = json.loads(cleaned)
+        data.setdefault("query", query)
+        return ResearchReport(**data)
+    except Exception:
+        pass
+
+    # ── Step 6: try json.loads on the raw text as last resort ─────────
+    try:
+        data = json.loads(raw)
+        data.setdefault("query", query)
+        return ResearchReport(**data)
+    except Exception:
+        pass
+
+    # ── Step 7: return a minimal report so the pipeline never crashes ─
+    _log.warning("_parse_report: all parse attempts failed; returning fallback report. Raw prefix: %r", raw[:300])
+    return ResearchReport(
+        query=query,
+        findings=[
+            "⚠️ The model response could not be parsed as structured JSON. "
+            "Raw output excerpt below:",
+            raw[:2000],
+        ],
+        recommendations=["Try re-running the query. If the issue persists, switch to Quick mode."],
+        sources=[],
+    )
+
+
+
 
 
 def _get_user_query(messages) -> str:
@@ -210,6 +309,42 @@ def router_node(state: AgentState) -> AgentState:
     return state
 
 
+async def auto_ingest_node(state: AgentState) -> AgentState:
+    """Automatically search the web and scrape top results for the user query.
+
+    This node drives the live RAG ingestion pipeline:
+      DuckDuckGo search → top URLs → scrape (Crawl4AI / requests) → embed → Qdrant
+
+    Quick mode scrapes 3 URLs; deep mode scrapes 6 for broader coverage.
+    The scraped content is immediately available for the downstream retrieval node.
+    """
+    import logging
+    _log = logging.getLogger(__name__)
+
+    user_id = state.get("user_id", "default")
+    query = _get_user_query(state.get("messages", []))
+    mode = state.get("mode", "quick")
+    # Quick: 4 URLs (speed matters); Deep: 12 URLs (breadth for SLR)
+    num_results = 4 if mode == "quick" else 12
+
+    if not query:
+        return state
+
+    try:
+        ingested = await search_and_scrape_for_query(
+            query=query,
+            user_id=user_id,
+            num_results=num_results,
+        )
+        existing = state.get("ingested_sources", []) or []
+        state["ingested_sources"] = existing + ingested
+        _log.info("auto_ingest_node: stored %d new sources for user=%s", len(ingested), user_id)
+    except Exception:
+        _log.warning("auto_ingest_node failed; continuing without fresh scrape", exc_info=True)
+
+    return state
+
+
 async def inject_memory_node(state: AgentState) -> AgentState:
     """Fetch 3-6 past summaries/preferences from Qdrant and inject into context."""
 
@@ -233,7 +368,7 @@ async def quick_research_node(state: AgentState) -> AgentState:
     docs = await retriever(query, RETRIEVAL_MMR_K)
     state["retrieved_context"] = docs
 
-    parser = PydanticOutputParser(pydantic_object=ResearchReport)
+    _parser = PydanticOutputParser(pydantic_object=ResearchReport)
     prompt = _load_template("system_quick.j2")
     llm = _quick_llm()
     # Use llm directly to capture response_metadata for token tracking
@@ -244,10 +379,10 @@ async def quick_research_node(state: AgentState) -> AgentState:
             "query": query,
             "context": [d.page_content for d in docs],
             "past_summaries": [d.page_content for d in state.get("retrieved_context", []) if d.metadata.get("type") == "memory"],
-            "format_instructions": parser.get_format_instructions(),
+            "format_instructions": _parser.get_format_instructions(),
         }
     )
-    result = parser.parse(llm_response.content)
+    result = _parse_report(llm_response.content, query)
 
     # Enforce exactly 5 sources for quick mode (truncate/pad from retrieved docs)
     sources = [d.metadata.get("source") or d.metadata.get("url") or f"doc-{i}" for i, d in enumerate(docs[:5], 1)]
@@ -278,7 +413,7 @@ async def deep_research_node(state: AgentState) -> AgentState:
     final_docs = retrieval.mmr_select(reranked, query=query, k=RERANK_TOP_K, lambda_mult=0.5)
     state["retrieved_context"] = final_docs
 
-    parser = PydanticOutputParser(pydantic_object=ResearchReport)
+    _parser = PydanticOutputParser(pydantic_object=ResearchReport)
     prompt = _load_template("system_deep.j2")
     chain_prompt = prompt | llm
 
@@ -287,10 +422,10 @@ async def deep_research_node(state: AgentState) -> AgentState:
             "query": query,
             "context": [d.page_content for d in final_docs],
             "past_summaries": [d.page_content for d in state.get("retrieved_context", []) if d.metadata.get("type") == "memory"],
-            "format_instructions": parser.get_format_instructions(),
+            "format_instructions": _parser.get_format_instructions(),
         }
     )
-    result = parser.parse(llm_response.content)
+    result = _parse_report(llm_response.content, query)
     state["report"] = result
 
     usage = _extract_usage(llm_response)
@@ -299,34 +434,103 @@ async def deep_research_node(state: AgentState) -> AgentState:
 
 
 async def reflect_node(state: AgentState) -> AgentState:
-    """Light reflection to adjust tone/completeness; deep-mode only."""
+    """SLR quality-review pass for deep mode.
 
+    Checks every section of the report for completeness and depth.
+    Builds a targeted critique then requests the LLM to expand and improve
+    exactly the sections that are thin or missing.
+    """
     if state.get("mode") != "deep" or not state.get("report"):
         return state
 
     report = state["report"]
+
+    # ── 1. Audit which SLR sections need improvement ──────────────────
+    issues: list[str] = []
+
+    if len(report.introduction) < 300:
+        issues.append("introduction is too short (< 300 chars); expand with historical context and scope")
+    if len(report.methodology) < 150:
+        issues.append("methodology is missing or too brief; describe the search strategy and inclusion criteria")
+    if len(report.state_of_the_art) < 4:
+        issues.append(f"state_of_the_art has only {len(report.state_of_the_art)} entries; add more thematic clusters covering all major aspects")
+    for i, soa in enumerate(report.state_of_the_art):
+        if len(soa) < 150:
+            issues.append(f"state_of_the_art[{i}] is too thin; expand with specific systems, metrics, and paper references")
+    if len(report.comparative_analysis) < 300:
+        issues.append("comparative_analysis lacks depth; add a comparison table and benchmark figures")
+    if len(report.tradeoffs) < 5:
+        issues.append("tradeoffs list needs at least 8 items covering accuracy/efficiency, open vs proprietary, etc.")
+    if len(report.research_gaps) < 4:
+        issues.append("research_gaps needs at least 6 concrete open problems with evidence from the literature")
+    if len(report.future_directions) < 4:
+        issues.append("future_directions needs at least 6 items across near/medium/long-term horizons")
+    if len(report.findings) < 3:
+        issues.append("findings need at least 5 high-level practitioner take-aways")
+    if len(report.recommendations) < 4:
+        issues.append("recommendations need at least 6 concrete actionable items")
+    if len(report.conclusion) < 200:
+        issues.append("conclusion is too brief; synthesise the core answer and open challenges")
+    if len(report.sources) < 5:
+        issues.append("cite more sources — at least 8 URLs/paper titles from the retrieved context")
+
+    # If quality is already acceptable, return unchanged
+    if not issues:
+        return state
+
+    critique = "\n".join(f"- {iss}" for iss in issues)
+
     reflection_prompt = ChatPromptTemplate.from_messages(
         [
             (
                 "system",
-                "You are a critical reviewer. Tighten clarity, ensure tradeoffs and recommendations are concrete."
-                " Return the improved report in JSON.",
+                """You are a senior academic editor reviewing a Systematic Literature Review (SLR).
+Your task is to fix the specific quality issues listed below and return the COMPLETE improved report.
+
+CRITICAL OUTPUT RULE: Your entire response MUST be a single valid JSON object.
+Do NOT write any text, explanation, thinking, or commentary before or after the JSON.
+Do NOT use markdown code fences. Begin directly with the JSON opening brace.
+
+Rules:
+- Do NOT trim or shorten any section that is already good.
+- Expand only the sections listed in the critique.
+- Maintain academic rigour; never fabricate sources or metrics.
+- Use markdown (tables, **bold**, bullets) inside string fields where it aids readability.
+- All SLR fields must be populated: introduction, methodology, state_of_the_art,
+  comparative_analysis, tradeoffs, research_gaps, future_directions,
+  findings, recommendations, conclusion, sources.
+- Return the entire report as valid JSON matching the format below.""",
             ),
-            ("human", "Current report: {report}\n\nFormat: {format_instructions}"),
+            (
+                "human",
+                "Critique of the current draft:\n{critique}\n\n"
+                "Current draft JSON:\n{report}\n\n"
+                "Format:\n{format_instructions}",
+            ),
         ]
     )
-    parser = PydanticOutputParser(pydantic_object=ResearchReport)
+    _parser = PydanticOutputParser(pydantic_object=ResearchReport)
     llm = _deep_llm()
     chain_prompt = reflection_prompt | llm
 
     llm_response = await chain_prompt.ainvoke(
         {
+            "critique": critique,
             "report": report.model_dump_json(),
-            "format_instructions": parser.get_format_instructions(),
+            "format_instructions": _parser.get_format_instructions(),
         }
     )
-    improved = parser.parse(llm_response.content)
-    state["report"] = improved
+    improved = _parse_report(llm_response.content, report.query)
+    # ── 2. Only replace if the improved report is valid and has SLR depth ──
+    # FALLBACK CHECK: if improved report contains the "⚠️" warning, skip it.
+    is_fallback = any("⚠️" in f for f in improved.findings)
+    has_depth = bool(len(improved.introduction) > 300 or len(improved.state_of_the_art) >= 3)
+
+    if not is_fallback and has_depth:
+        state["report"] = improved
+        _log.info("reflect_node: successfully improved report quality")
+    else:
+        _log.warning("reflect_node: improved report was fallback or thin; keeping original")
 
     usage = _extract_usage(llm_response)
     state = _accumulate_usage(state, usage)
@@ -376,6 +580,8 @@ async def synthesize_node(state: AgentState) -> AgentState:
             except Exception:
                 pass  # chart generation is best-effort; never block synthesis
 
+    # Include metadata for rendering
+    report.run_mode = state.get("mode", "quick")
     state["report"] = report
     return state
 
@@ -401,6 +607,7 @@ def _build_workflow() -> StateGraph:
     graph = StateGraph(AgentState)
 
     graph.add_node("router", router_node)
+    graph.add_node("auto_ingest", auto_ingest_node)
     graph.add_node("inject_memory", inject_memory_node)
     graph.add_node("quick_research", quick_research_node)
     graph.add_node("deep_research", deep_research_node)
@@ -410,8 +617,12 @@ def _build_workflow() -> StateGraph:
 
     graph.set_entry_point("router")
 
+    # router sets the mode, then auto_ingest always runs to populate Qdrant
+    graph.add_edge("router", "auto_ingest")
+
+    # after scraping fresh content, branch on mode
     graph.add_conditional_edges(
-        "router",
+        "auto_ingest",
         lambda state: state.get("mode", "quick"),
         {
             "quick": "quick_research",

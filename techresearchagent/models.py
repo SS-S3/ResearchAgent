@@ -28,9 +28,16 @@ from pydantic import BaseModel, Field
 
 
 class ResearchReport(BaseModel):
-    """Structured research synthesis returned in both quick and deep modes."""
+    """Structured research synthesis returned in both quick and deep modes.
+
+    Quick mode populates: query, findings, tradeoffs, recommendations, sources.
+    Deep mode additionally populates the SLR-specific fields below for a
+    comprehensive Systematic Literature Review quality output.
+    """
 
     query: str = Field(..., description="Original user question.")
+
+    # ── Core fields (both modes) ─────────────────────────────────────
     findings: List[str] = Field(
         default_factory=list,
         description="Key findings or insights distilled for the user.",
@@ -51,6 +58,63 @@ class ResearchReport(BaseModel):
         default_factory=list,
         description="Base64-encoded images or textual descriptions of generated charts.",
     )
+
+    # ── SLR-specific fields (deep mode only) ─────────────────────────
+    introduction: str = Field(
+        "",
+        description=(
+            "Deep mode: Detailed introduction covering why this topic matters, "
+            "historical context, scope, and research objectives of this SLR."
+        ),
+    )
+    methodology: str = Field(
+        "",
+        description=(
+            "Deep mode: SLR methodology — search strategy, inclusion/exclusion criteria, "
+            "quality assessment approach, and synthesis method used."
+        ),
+    )
+    state_of_the_art: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Deep mode: One detailed paragraph per major sub-topic or technology cluster, "
+            "covering current advancements, key papers, systems, and results."
+        ),
+    )
+    comparative_analysis: str = Field(
+        "",
+        description=(
+            "Deep mode: Cross-cutting comparison of the approaches/systems identified — "
+            "performance benchmarks, architectural differences, scalability, and maturity."
+        ),
+    )
+    research_gaps: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Deep mode: Concrete open problems, understudied areas, reproducibility issues, "
+            "and limitations found across the reviewed literature."
+        ),
+    )
+    future_directions: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Deep mode: Promising research avenues, speculative breakthroughs, "
+            "interdisciplinary opportunities, and near/long-term possibilities."
+        ),
+    )
+    conclusion: str = Field(
+        "",
+        description=(
+            "Deep mode: Synthesised conclusion — what the field has achieved, "
+            "what remains unsolved, and the overarching takeaway for practitioners."
+        ),
+    )
+    run_mode: str = Field(
+        "quick",
+        description="The mode (quick or deep) used to generate this report."
+    )
+
+    # ── Cost / telemetry ─────────────────────────────────────────────
     cost_estimate_usd: float = Field(
         0.0,
         description="Estimated USD cost for the end-to-end query (LLM + tools).",
