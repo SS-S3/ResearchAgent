@@ -8,7 +8,6 @@ Run: streamlit run app.py
 from __future__ import annotations
 
 import asyncio
-import base64
 import sys
 import tempfile
 from pathlib import Path
@@ -203,6 +202,14 @@ def _run_async(coro):
     finally:
         loop.close()
 
+def _get_remaining_usage(user_id: str, mode: str):
+    """Return remaining-daily-request info for the user/mode, or None on failure."""
+    try:
+        from techresearchagent.tools.rate_limiter import get_usage
+        return _run_async(get_usage(user_id=user_id or "default", mode=mode))
+    except Exception:
+        return None
+
 @st.cache_resource
 def _get_graph():
     from techresearchagent.graph import build_graph
@@ -243,6 +250,10 @@ def main():
             key="main_mode_select"
         )
         st.session_state.mode = mode
+        # Remaining-request caption based on the selected mode
+        _usage = _get_remaining_usage(st.session_state.user_id, mode)
+        if _usage is not None:
+            st.caption(f"{_usage['remaining']}/{_usage['limit']} requests remaining today")
     with c2:
         user_id = st.text_input(
             "User ID",
@@ -346,7 +357,14 @@ def _run_research(query, mode, user_id):
                 st.session_state.history.append({"query": query, "mode": mode, "report": r_dict})
                 st.rerun()
         except Exception as e:
-            st.error(f"Research failed: {e}")
+            from techresearchagent.tools.rate_limiter import RateLimitExceededError
+            if isinstance(e, RateLimitExceededError):
+                st.error(
+                    f"🚫 Daily request limit reached for {e.mode} mode "
+                    f"({e.used}/{e.limit} used). Please try again tomorrow or switch modes."
+                )
+            else:
+                st.error(f"Research failed: {e}")
 
 def _render_turn(query, mode, report, t):
     # User Question

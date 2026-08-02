@@ -7,7 +7,7 @@ from __future__ import annotations
 import sys
 import asyncio
 import logging
-from typing import Dict, List, Optional
+from typing import List, Optional
 from uuid import uuid4
 
 from fastembed import TextEmbedding

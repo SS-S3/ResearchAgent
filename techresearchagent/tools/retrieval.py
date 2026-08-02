@@ -10,7 +10,7 @@ import sys
 import threading
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence
 
 import numpy as np
 from fastembed import TextEmbedding
@@ -74,8 +74,25 @@ class _DummyEmbedder:
         return out
 
 
+class _ListEmbeddingAdapter:
+    """Wrap any embedder so that ``.embed()`` always returns a ``list``.
+
+    ``fastembed.TextEmbedding.embed()`` returns a generator (it *yields* numpy
+    arrays).  Downstream code and tests expect a materialised list so that
+    ``len()``, indexing, and ``list(...)`` work uniformly for both the real
+    embedder and the dummy fallback.
+    """
+
+    def __init__(self, embedder: Any):
+        self._inner = embedder
+        self.model_name = getattr(embedder, "model_name", None)
+
+    def embed(self, texts: Sequence[str]) -> List[List[float]]:
+        return list(self._inner.embed(texts))
+
+
 @lru_cache(maxsize=1)
-def get_embedder() -> TextEmbedding | _DummyEmbedder:
+def get_embedder() -> _ListEmbeddingAdapter:
     def _try_load() -> TextEmbedding:
         try:
             return TextEmbedding(model_name=EMBEDDING_MODEL)
@@ -97,13 +114,13 @@ def get_embedder() -> TextEmbedding | _DummyEmbedder:
             raise
 
     try:
-        return _try_load()
+        return _ListEmbeddingAdapter(_try_load())
     except Exception:
         # Could be network issues, missing ONNX cache, etc. Dump a warning
         # and return a dummy embedder so that MMR and tests continue.
         import logging
         logging.getLogger(__name__).warning("fallback to dummy embedder")
-        return _DummyEmbedder(model_name=EMBEDDING_MODEL)
+        return _ListEmbeddingAdapter(_DummyEmbedder(model_name=EMBEDDING_MODEL))
 
 
 def _clear_stale_lock(path: Path) -> None:

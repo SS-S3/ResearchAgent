@@ -8,7 +8,8 @@ The design emphasizes:
 - Retrieval + rerank (MMR, summary-first)
 - Reliability via retries and guarded fallbacks
 - Structured outputs using Pydantic parsers
-- Dual-provider LLM routing (Groq for quick, Fireworks for deep)
+- Groq-only LLM routing (llama-3.1-8b-instant for quick, openai/gpt-oss-120b for deep)
+- Per-user daily rate limiting (15/day quick, 5/day deep)
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
@@ -30,14 +31,12 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 # Core LLM helpers
 try:
     from langchain_core.documents import Document
-    from langchain_core.messages import BaseMessage
     from langchain_core.output_parsers import PydanticOutputParser
     from langchain_core.prompts import ChatPromptTemplate
     from langchain_openai import ChatOpenAI
 except ImportError:  # pragma: no cover - should only happen in unusual envs
     # fall back to the same imports; let ImportError surface if missing
     from langchain_core.documents import Document
-    from langchain_core.messages import BaseMessage
     from langchain_core.output_parsers import PydanticOutputParser
     from langchain_core.prompts import ChatPromptTemplate
     from langchain_openai import ChatOpenAI
@@ -46,9 +45,11 @@ except ImportError:  # pragma: no cover - should only happen in unusual envs
 try:
     from tools import memory, retrieval
     from tools.ingest import search_and_scrape_for_query
+    from tools.rate_limiter import RateLimitExceededError, check_and_increment
 except ImportError:
     from techresearchagent.tools import memory, retrieval
     from techresearchagent.tools.ingest import search_and_scrape_for_query
+    from techresearchagent.tools.rate_limiter import RateLimitExceededError, check_and_increment
 
 # configuration constants
 try:
@@ -60,10 +61,11 @@ try:
         DEEP_MODEL,
         LLM_REQUEST_TIMEOUT,
         LLM_TEMPERATURE,
-        OPENAI_API_KEY,
-        OPENAI_BASE_URL,
+        LLM_TEMPERATURE_DEEP,
+        LLM_TEMPERATURE_QUICK,
         QUICK_API_KEY,
         QUICK_BASE_URL,
+        QUICK_MAX_TOKENS,
         QUICK_MODEL,
         RERANK_TOP_K,
         RETRIEVAL_INITIAL_K,
@@ -79,10 +81,11 @@ except ImportError:  # running as package
         DEEP_MODEL,
         LLM_REQUEST_TIMEOUT,
         LLM_TEMPERATURE,
-        OPENAI_API_KEY,
-        OPENAI_BASE_URL,
+        LLM_TEMPERATURE_DEEP,
+        LLM_TEMPERATURE_QUICK,
         QUICK_API_KEY,
         QUICK_BASE_URL,
+        QUICK_MAX_TOKENS,
         QUICK_MODEL,
         RERANK_TOP_K,
         RETRIEVAL_INITIAL_K,
@@ -124,28 +127,30 @@ env = Environment(
 
 @retry(wait=wait_exponential(multiplier=1, min=1, max=6), stop=stop_after_attempt(3))
 def _quick_llm() -> ChatOpenAI:
-    """Factory for quick-mode LLM (Groq / free tier)."""
-    api_key = QUICK_API_KEY or OPENAI_API_KEY
-    base_url = QUICK_BASE_URL if QUICK_API_KEY else OPENAI_BASE_URL
+    """Factory for quick-mode LLM (Groq — llama-3.1-8b-instant), low temperature, capped tokens."""
     return ChatOpenAI(
-        api_key=api_key,
+        api_key=QUICK_API_KEY,
         model=QUICK_MODEL,
-        base_url=base_url,
-        temperature=LLM_TEMPERATURE,
+        base_url=QUICK_BASE_URL,
+        temperature=LLM_TEMPERATURE_QUICK,
         timeout=LLM_REQUEST_TIMEOUT,
+        max_tokens=QUICK_MAX_TOKENS,
     )
 
 
 @retry(wait=wait_exponential(multiplier=1, min=1, max=6), stop=stop_after_attempt(3))
 def _deep_llm() -> ChatOpenAI:
-    """Factory for deep-mode LLM (Fireworks / OpenRouter) with high output token budget."""
-    api_key = DEEP_API_KEY or OPENAI_API_KEY
-    base_url = DEEP_BASE_URL if DEEP_API_KEY else OPENAI_BASE_URL
+    """Factory for deep-mode LLM (Groq — openai/gpt-oss-120b) with high output token budget.
+
+    Groq-only: uses DEEP_API_KEY if set (any Groq key), otherwise falls back to
+    QUICK_API_KEY so a single Groq key powers both modes.
+    """
+    api_key = DEEP_API_KEY or QUICK_API_KEY
     return ChatOpenAI(
         api_key=api_key,
         model=DEEP_MODEL,
-        base_url=base_url,
-        temperature=LLM_TEMPERATURE,
+        base_url=DEEP_BASE_URL,
+        temperature=LLM_TEMPERATURE_DEEP,
         timeout=LLM_REQUEST_TIMEOUT,
         max_tokens=DEEP_MAX_TOKENS,
     )
@@ -306,6 +311,28 @@ def router_node(state: AgentState) -> AgentState:
         else:
             mode = "quick"
     state["mode"] = mode  # ensure set
+    return state
+
+
+async def rate_limit_node(state: AgentState) -> AgentState:
+    """Enforce per-user daily request caps for the active mode.
+
+    Quick mode: QUICK_DAILY_LIMIT (15) requests/user/day.
+    Deep  mode: DEEP_DAILY_LIMIT  (5)  requests/user/day.
+
+    Raises ``RateLimitExceededError`` when the quota is exhausted so the caller
+    (UI) can surface a friendly message.  Otherwise atomically increments the
+    counter and returns the state unchanged.
+    """
+    user_id = state.get("user_id", "default")
+    mode = state.get("mode", "quick")
+    usage = await check_and_increment(user_id=user_id, mode=mode)
+    _log.info(
+        "rate_limit: user=%s mode=%s usage=%s",
+        user_id,
+        mode,
+        usage,
+    )
     return state
 
 
@@ -607,6 +634,7 @@ def _build_workflow() -> StateGraph:
     graph = StateGraph(AgentState)
 
     graph.add_node("router", router_node)
+    graph.add_node("rate_limit", rate_limit_node)
     graph.add_node("auto_ingest", auto_ingest_node)
     graph.add_node("inject_memory", inject_memory_node)
     graph.add_node("quick_research", quick_research_node)
@@ -617,8 +645,10 @@ def _build_workflow() -> StateGraph:
 
     graph.set_entry_point("router")
 
-    # router sets the mode, then auto_ingest always runs to populate Qdrant
-    graph.add_edge("router", "auto_ingest")
+    # router sets the mode; rate_limit enforces daily per-user caps, then
+    # auto_ingest always runs to populate Qdrant
+    graph.add_edge("router", "rate_limit")
+    graph.add_edge("rate_limit", "auto_ingest")
 
     # after scraping fresh content, branch on mode
     graph.add_conditional_edges(
@@ -657,6 +687,10 @@ def build_graph() -> Any:
     For production use with persistent SQLite storage, use
     ``async_graph_context()`` instead.
     """
+    # Ensure the persistent checkpoint directory exists (used by async_graph_context).
+    # Creating it up-front avoids race conditions and satisfies tooling that
+    # expects the path to be present once a graph is built.
+    CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
     checkpointer = MemorySaver()
     return _build_workflow().compile(checkpointer=checkpointer)
 

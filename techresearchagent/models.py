@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from typing import Annotated, Dict, List, Literal, Optional, TypedDict
 
-import sys
-
 # During tests we import modules directly from the project root (e.g. ``from models import ResearchReport``).
 # When that happens we end up loading the same file twice under two different names
 # (``models`` and ``techresearchagent.models``), which breaks ``isinstance`` checks.
