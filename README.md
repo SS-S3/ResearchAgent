@@ -99,8 +99,8 @@ When the agent detects comparable numeric data (e.g., latencies, costs), it trig
 - **Engine**: LangChain, Pydantic (Data Integrity)
 - **Vector DB**: Qdrant (HNSW / Sparse-Vector Hybrid)
 - **LLMs**:
-  - **Quick**: Llama 3.3 70B via Groq (Ultra-low latency)
-  - **Deep**: Qwen-2.5-Coder / DeepSeek-V3 via Fireworks AI (High reasoning)
+  - **Quick**: llama-3.1-8b-instant via Groq (Ultra-low latency)
+  - **Deep**: openai/gpt-oss-120b via Groq (High reasoning)
 - **Scraping**: Crawl4AI (LLM-ready markdown extraction)
 - **UI**: Streamlit (Reactive component architecture)
 
