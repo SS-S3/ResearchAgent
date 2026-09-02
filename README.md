@@ -138,7 +138,5 @@ streamlit run app.py
 
 ---
 
-## ⚖️ License
-Distributed under the **MIT License**. See `LICENSE` for more information.
 
-*Built for the [INSERT HACKATHON NAME] Hackathon 2026.*
+
